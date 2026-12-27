@@ -1,12 +1,16 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useLayout } from '@/context/LayoutContext';
 import { useLocale } from '@/context/LocaleContext';
 import CardSearchInput, { CardSearchResult } from './CardSearchInput';
+import TableCardScanner from './TableCardScanner';
+import { scannerGameForRoom, type ScannerVideoSource } from '@/lib/scannerGames';
+import { scannerMessages } from '@/lib/scannerMessages';
 
 interface RightPanelProps {
     remoteStream?: MediaStream | null;
-    onDeclareCard?: (card: any) => void;
-    lastReceivedCard?: any | null;
+    scannerSources?: ScannerVideoSource[];
+    onDeclareCard?: (card: CardData) => void;
+    lastReceivedCard?: CardData | null;
     dataChannelState?: string;
     iceConnectionState?: string;
     connectionLogs?: string[];
@@ -23,11 +27,21 @@ interface CardData {
     timestamp: number;
     // Optional extras for other games
     gameType?: string;
+    cardId?: string;
+    roomId?: string | null;
 }
 
-const RightPanel: React.FC<RightPanelProps> = ({ remoteStream, onDeclareCard, lastReceivedCard, dataChannelState, iceConnectionState, connectionLogs, sendPing, reconnect }) => {
+const RightPanel: React.FC<RightPanelProps> = ({ remoteStream, scannerSources = [], onDeclareCard, lastReceivedCard, dataChannelState, iceConnectionState, connectionLogs, sendPing }) => {
     const { gameType, currentRoomId, isCardPanelOpen, setIsCardPanelOpen, inspectedCard, setInspectedCard } = useLayout();
-    const { t } = useLocale();
+    const { t, locale } = useLocale();
+    const scannerGame = scannerGameForRoom(gameType);
+    const messages = scannerMessages[locale];
+    const scope = `${currentRoomId}:${gameType}`;
+    const declarationScope = useRef<string | null>(scope);
+    useEffect(() => {
+        declarationScope.current = scope;
+        return () => { declarationScope.current = null; };
+    }, [scope]);
 
     // DEBUG: Log gameType on mount and changes
     useEffect(() => {
@@ -38,9 +52,7 @@ const RightPanel: React.FC<RightPanelProps> = ({ remoteStream, onDeclareCard, la
     const [scannedCards, setScannedCards] = useState<CardData[]>([]);
     const [zoomedCard, setZoomedCard] = useState<CardData | null>(null);
 
-    useEffect(() => {
-        if (inspectedCard) setActiveTab('cards');
-    }, [inspectedCard]);
+    const displayedTab = inspectedCard ? 'cards' : activeTab;
 
     const featuredCard = inspectedCard
         ? {
@@ -53,8 +65,11 @@ const RightPanel: React.FC<RightPanelProps> = ({ remoteStream, onDeclareCard, la
         : scannedCards[0] ?? null;
 
     // Sync: Listen for incoming cards
+    /* eslint-disable react-hooks/set-state-in-effect -- Each discrete WebRTC receipt appends to the local play history. */
     useEffect(() => {
         if (lastReceivedCard) {
+            if (lastReceivedCard.roomId && lastReceivedCard.roomId !== currentRoomId) return;
+            if (lastReceivedCard.gameType && scannerGameForRoom(lastReceivedCard.gameType) !== scannerGame) return;
             setInspectedCard(null);
             setScannedCards(prev => {
                 if (prev.length > 0 && prev[0].timestamp === lastReceivedCard.timestamp && prev[0].name === lastReceivedCard.name) {
@@ -64,140 +79,47 @@ const RightPanel: React.FC<RightPanelProps> = ({ remoteStream, onDeclareCard, la
             });
             setActiveTab('cards');
         }
-    }, [lastReceivedCard, setInspectedCard]);
+    }, [lastReceivedCard, setInspectedCard, currentRoomId, scannerGame]);
+    /* eslint-enable react-hooks/set-state-in-effect */
 
     // Handle "Declare" (Clicking a result)
     const handleDeclareCard = async (result: CardSearchResult) => {
+        const requestScope = scope;
         setInspectedCard(null);
-        const tempId = Math.random().toString(36).substr(2, 9);
-        const timestamp = Date.now();
-
-        // Initial Object (Optimistic)
+        setActiveTab('cards');
         const newCard: CardData = {
-            id: tempId,
-            name: result.name,
-            desc: "Caricamento effetti...",
-            image_url: result.image_url,
-            image_url_small: result.image_url,
-            timestamp: timestamp
+            id: crypto.randomUUID(), cardId: String(result.id), roomId: currentRoomId,
+            gameType: gameType || 'Yugioh', name: result.name,
+            desc: result.desc || result.oracle_text || result.text || messages.details,
+            image_url: result.image_large || result.image_url,
+            image_url_small: result.image_url, timestamp: Date.now(),
         };
-
-        // 1. Show immediately locally
         setScannedCards(prev => [newCard, ...prev]);
+        let declaredCard = newCard;
 
-        // 2. Fetch Details
-        // Logic branches based on Game Type
-        const currentGameType = gameType || 'Yugioh';
-
-        if (currentGameType === 'Pokemon') {
-            // Pokemon cards: the image contains all the information
-            // Just set a simple description
-            const updatedDesc = "Visualizza i dettagli sulla carta.";
-
-            setScannedCards(prev => prev.map(c =>
-                c.id === tempId ? { ...c, desc: updatedDesc } : c
-            ));
-
-            // Broadcast to opponent
-            if (onDeclareCard) {
-                console.log("Broadcasting Pokemon card:", newCard.name);
-                onDeclareCard({ ...newCard, desc: updatedDesc });
-            }
-
-        } else if (currentGameType === 'Magic' || currentGameType === 'Magic: The Gathering') {
-            // Magic Logic
-            // The text is already in the search result (passed from Python > route.ts)
-            const magicDesc = result.oracle_text || "Nessun effetto disponibile.";
-
-            setScannedCards(prev => prev.map(c =>
-                c.id === tempId ? { ...c, desc: magicDesc } : c
-            ));
-
-
-            if (onDeclareCard) {
-                console.log("Broadcasting Magic card:", newCard.name);
-                onDeclareCard({ ...newCard, desc: magicDesc });
-            }
-
-        } else if (currentGameType === 'OnePiece' || currentGameType === 'One Piece') {
-            // One Piece Logic
-            const opDesc = result.text || "Nessun effetto disponibile.";
-
-            setScannedCards(prev => prev.map(c =>
-                c.id === tempId ? { ...c, desc: opDesc } : c
-            ));
-
-            if (onDeclareCard) {
-                console.log("Broadcasting One Piece card:", newCard.name);
-                onDeclareCard({ ...newCard, desc: opDesc });
-            }
-
-        } else if (result.desc) {
-            // Card text now ships with the search result, so there is nothing
-            // left to fetch. Older rows seeded before the metadata migration
-            // have no description and still fall through to YGOPRODeck below.
-            setScannedCards(prev => prev.map(c =>
-                c.id === tempId ? { ...c, desc: result.desc! } : c
-            ));
-            if (onDeclareCard) {
-                onDeclareCard({ ...newCard, desc: result.desc });
-            }
-
-        } else {
-            // YUGIOH Logic (Existing)
-            const fetchDetails = async (lang?: string) => {
-                const langParam = lang ? `&language=${lang}` : '';
-                const res = await fetch(`https://db.ygoprodeck.com/api/v7/cardinfo.php?id=${result.id}${langParam}`);
-                if (!res.ok) throw new Error("API Error");
-                return await res.json();
+        // Only legacy Yu-Gi-Oh search rows may need an effects lookup. Other games
+        // and visual matches already have an image and must not query that API.
+        if (scannerGame === 'yugioh' && !result.desc) {
+            const fetchDetails = async (language?: string) => {
+                const url = new URL('https://db.ygoprodeck.com/api/v7/cardinfo.php');
+                url.searchParams.set('id', String(result.id));
+                if (language) url.searchParams.set('language', language);
+                const response = await fetch(url, { signal: AbortSignal.timeout(8000) });
+                if (!response.ok) throw Error('Card details unavailable');
+                return response.json();
             };
-
             try {
                 let data;
-                // A. Try Italian first
-                try {
-                    data = await fetchDetails('it');
-                } catch {
-                    console.warn("IT fetch warning, retrying EN...");
+                if (locale !== 'en') {
+                    try { data = await fetchDetails(locale); } catch { /* Use the default language. */ }
                 }
-
-                // B. Fallback to English if Italian failed
-                if (!data || !data.data) {
-                    try {
-                        data = await fetchDetails();
-                    } catch (e) {
-                        console.error("EN fetch failed too", e);
-                    }
-                }
-
-                let finalDesc = "Nessun effetto disponibile.";
-                if (data && data.data && data.data.length > 0) {
-                    finalDesc = data.data[0].desc;
-                }
-
-                // Update local state
-                setScannedCards(prev => prev.map(c =>
-                    c.id === tempId ? { ...c, desc: finalDesc } : c
-                ));
-
-                // Broadcast to opponent
-                if (onDeclareCard) {
-                    console.log("Broadcasting YuGiOh card:", newCard.name);
-                    onDeclareCard({ ...newCard, desc: finalDesc });
-                }
-            } catch (e) {
-                console.error("Desc fetch fatal error", e);
-                const errorDesc = "Errore di connessione. Impossibile scaricare l'effetto.";
-
-                setScannedCards(prev => prev.map(c =>
-                    c.id === tempId ? { ...c, desc: errorDesc } : c
-                ));
-
-                if (onDeclareCard) {
-                    onDeclareCard({ ...newCard, desc: errorDesc });
-                }
-            }
+                if (!data?.data?.length) data = await fetchDetails();
+                declaredCard = { ...newCard, desc: data?.data?.[0]?.desc || messages.details };
+            } catch { /* Recognition/search remains usable when details are unavailable. */ }
+            if (declarationScope.current !== requestScope) return;
+            setScannedCards(prev => prev.map(card => card.id === newCard.id ? declaredCard : card));
         }
+        if (declarationScope.current === requestScope) onDeclareCard?.(declaredCard);
     };
 
     return (
@@ -212,15 +134,15 @@ const RightPanel: React.FC<RightPanelProps> = ({ remoteStream, onDeclareCard, la
             {/* Tab Header */}
             <div className="panel-tabs">
                 <button
-                    className={`panel-tab ${activeTab === 'cards' ? 'active' : ''}`}
+                    className={`panel-tab ${displayedTab === 'cards' ? 'active' : ''}`}
                     onClick={() => setActiveTab('cards')}
                 >
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M2 17l10 5 10-5M2 12l10 5 10-5M2 7l10 5 10-5" /></svg>
                     Carte
                 </button>
                 <button
-                    className={`panel-tab ${activeTab === 'log' ? 'active' : ''}`}
-                    onClick={() => setActiveTab('log')}
+                    className={`panel-tab ${displayedTab === 'log' ? 'active' : ''}`}
+                    onClick={() => { setInspectedCard(null); setActiveTab('log'); }}
                 >
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="10" /><polyline points="12 6 12 12 16 14" /></svg>
                     Logs
@@ -238,8 +160,10 @@ const RightPanel: React.FC<RightPanelProps> = ({ remoteStream, onDeclareCard, la
 
             {/* Content Area */}
             <div className="panel-content">
-                {activeTab === 'cards' ? (
+                {displayedTab === 'cards' ? (
                     <div className="cards-view">
+
+                        {scannerGame && <TableCardScanner game={scannerGame} sources={scannerSources} onDeclare={handleDeclareCard} />}
 
                         {/* Latest Card */}
                         {featuredCard && (
@@ -358,6 +282,8 @@ const RightPanel: React.FC<RightPanelProps> = ({ remoteStream, onDeclareCard, la
                     gap: 10px;
                     position: relative;
                 }
+                .cards-view { overflow-y: auto; min-height: 0; }
+                .latest-card-section, .history-section { flex-shrink: 0; }
                 .section-title {
                     font-size: 11px;
                     color: var(--text-muted);

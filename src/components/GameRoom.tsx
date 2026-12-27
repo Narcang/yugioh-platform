@@ -1,5 +1,5 @@
 "use client";
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import Sidebar from '@/components/Sidebar';
 import RightPanel from '@/components/RightPanel';
 import GameArea from '@/components/GameArea';
@@ -28,7 +28,7 @@ import { applyTokenDrop, tokensLeavingCard, type TableToken, type TokenDrop } fr
 
 const GameRoom: React.FC = () => {
     const { currentRoomId, matchMode, playMode, selectedDeckId, gameType } = useLayout();
-    const { localStream, videoRotation } = useMedia();
+    const { localStream, videoRotation, isVideoEnabled } = useMedia();
     const { profile, user } = useAuth();
     const username = profile?.username || user?.email?.split('@')[0] || 'Duelist';
 
@@ -58,6 +58,16 @@ const GameRoom: React.FC = () => {
         sendPing,
         reconnect,
     } = useWebRTC(currentRoomId, localStream, username, matchMode, videoRotation, playMode);
+
+    const scannerSources = useMemo(() => [
+        { id: 'self', name: username, stream: isVideoEnabled ? localStream : null, rotation: videoRotation },
+        ...peers.map((peer, index) => ({
+            id: peer.id,
+            name: peers.some((other, i) => i !== index && other.username === peer.username)
+                ? `${peer.username} · ${index + 1}` : peer.username,
+            stream: peer.stream, rotation: peer.rotation,
+        })),
+    ], [username, localStream, videoRotation, isVideoEnabled, peers]);
 
     const { setCurrentPhase, applyTurn, setCurrentTurn, currentTurn, isTurnChanging } = useLayout();
     const [board, setBoard] = useState<PlayerBoard | null>(null);
@@ -200,7 +210,9 @@ const GameRoom: React.FC = () => {
                 onChangeToken={changeToken}
             />
             <RightPanel
+                key={`${currentRoomId}:${gameType}`}
                 remoteStream={remoteStream}
+                scannerSources={scannerSources}
                 onDeclareCard={sendCard}
                 lastReceivedCard={latestReceivedCard}
                 dataChannelState={dataChannelState}
