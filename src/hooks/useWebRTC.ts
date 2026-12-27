@@ -6,39 +6,9 @@ import { MatchMode, PlayMode, TeamId, autoTeamFor, buildTurnOrder } from '@/lib/
 import type { BoardCard, PublicBoardView } from '@/lib/digitalBoard';
 import type { TableToken } from '@/lib/tokens';
 import type { DiceRoll } from '@/lib/dice';
+import { FALLBACK_RTC_CONFIGURATION, readRtcConfiguration } from '@/lib/rtcConfiguration';
 
-const ICE_SERVERS = {
-    iceServers: [
-        { urls: 'stun:stun.l.google.com:19302' },
-        { urls: 'stun:stun1.l.google.com:19302' },
-        { urls: 'stun:stun2.l.google.com:19302' },
-        { urls: 'stun:stun3.l.google.com:19302' },
-        { urls: 'stun:stun4.l.google.com:19302' },
-        { urls: 'stun:global.stun.twilio.com:3478' },
-        // Free TURN relay servers (Open Relay) — required for symmetric NAT / mobile networks
-        {
-            urls: 'turn:openrelay.metered.ca:80',
-            username: 'openrelayproject',
-            credential: 'openrelayproject'
-        },
-        {
-            urls: 'turn:openrelay.metered.ca:443',
-            username: 'openrelayproject',
-            credential: 'openrelayproject'
-        },
-        {
-            urls: 'turn:openrelay.metered.ca:443?transport=tcp',
-            username: 'openrelayproject',
-            credential: 'openrelayproject'
-        },
-        // Backup free TURN — numb.viagenie.ca
-        {
-            urls: 'turn:numb.viagenie.ca',
-            username: 'webrtc@live.com',
-            credential: 'muazkh'
-        },
-    ]
-};
+
 
 export interface RemotePeer {
     id: string;
@@ -68,6 +38,7 @@ interface PresencePayload {
     team?: TeamId;
     rotation?: number;
     playMode?: PlayMode;
+    revision?: number;
 }
 
 /**
@@ -89,15 +60,38 @@ export const useWebRTC = (
 ) => {
     const [peers, setPeers] = useState<RemotePeer[]>([]);
     const [isConnected, setIsConnected] = useState(false);
+    const [rtcConfiguration, setRtcConfiguration] = useState<RTCConfiguration | null>(null);
+
+    useEffect(() => {
+        if (!roomId || rtcConfiguration) return;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 8000);
+        let disposed = false;
+        void fetch('/api/rtc-config', { method: 'POST', signal: controller.signal, cache: 'no-store' })
+            .then(response => {
+                if (!response.ok) throw new Error('RTC configuration unavailable');
+                return response.json();
+            })
+            .then(value => {
+                if (!disposed) setRtcConfiguration(readRtcConfiguration(value.iceServers));
+            })
+            .catch(() => {
+                if (!disposed) setRtcConfiguration(FALLBACK_RTC_CONFIGURATION);
+            })
+            .finally(() => clearTimeout(timeout));
+        return () => { disposed = true; clearTimeout(timeout); controller.abort(); };
+    }, [roomId, rtcConfiguration]);
 
     const clientId = useRef(Math.random().toString(36).substring(2, 10));
     const channel = useRef<RealtimeChannel | null>(null);
     const isSubscribed = useRef(false);
+    const publishMetadata = useRef<(() => void) | null>(null);
 
     const peerConnections = useRef<Map<string, RTCPeerConnection>>(new Map());
     const dataChannels = useRef<Map<string, RTCDataChannel>>(new Map());
     const peerMeta = useRef<Map<string, PeerMeta>>(new Map());
     const iceQueues = useRef<Map<string, RTCIceCandidate[]>>(new Map());
+    const offersInProgress = useRef(new WeakSet<RTCPeerConnection>());
 
     const localStreamRef = useRef<MediaStream | null>(null);
     const usernameRef = useRef(username);
@@ -247,13 +241,21 @@ export const useWebRTC = (
     // Create / fetch a peer connection
     // ─────────────────────────────────────────────────────────────────
     const createOffer = useCallback(async (peerId: string, pc: RTCPeerConnection) => {
+        // Presence, negotiationneeded and an explicit offer request can arrive
+        // together. A second asynchronous createOffer can otherwise reorder SDP
+        // media sections while the first offer is being installed.
+        if (pc.signalingState !== 'stable' || offersInProgress.current.has(pc)) return;
+        offersInProgress.current.add(pc);
         try {
             const offer = await pc.createOffer();
+            if (peerConnections.current.get(peerId) !== pc || pc.signalingState !== 'stable') return;
             await pc.setLocalDescription(offer);
             addLog(`Sending OFFER to ${peerId}`);
             signal('mesh-offer', { to: peerId, offer, username: usernameRef.current });
         } catch (e) {
             addLog(`Error creating OFFER for ${peerId}: ${e}`);
+        } finally {
+            offersInProgress.current.delete(pc);
         }
     }, [addLog, signal]);
 
@@ -266,7 +268,7 @@ export const useWebRTC = (
         if (existing) return existing;
 
         addLog(`Creating PeerConnection with ${peerId} (${isOfferer ? 'offerer' : 'answerer'})`);
-        const pc = new RTCPeerConnection(ICE_SERVERS);
+        const pc = new RTCPeerConnection(rtcConfiguration ?? FALLBACK_RTC_CONFIGURATION);
         peerConnections.current.set(peerId, pc);
         peerMeta.current.set(peerId, { username: peerUsername, isOfferer });
         iceQueues.current.set(peerId, []);
@@ -329,13 +331,13 @@ export const useWebRTC = (
         }
 
         return pc;
-    }, [addLog, createOffer, setupDataChannel, signal, upsertPeer]);
+    }, [addLog, createOffer, setupDataChannel, signal, upsertPeer, rtcConfiguration]);
 
     // ─────────────────────────────────────────────────────────────────
     // Signaling + presence
     // ─────────────────────────────────────────────────────────────────
     useEffect(() => {
-        if (!roomId) return;
+        if (!roomId || !rtcConfiguration) return;
 
         const myId = clientId.current;
         isSubscribed.current = false;
@@ -345,6 +347,47 @@ export const useWebRTC = (
             config: { presence: { key: myId } },
         });
         channel.current = signaling;
+        const departureTimers = new Map<string, ReturnType<typeof setTimeout>>();
+        const metadataByPeer = new Map<string, PresencePayload>();
+        let metadataRevision = 0;
+        let metadataValue = '';
+        let snapshot: PresencePayload;
+        let lastTrackedValue = '';
+        let lastTrackedAt = -Infinity;
+        let presenceTimer: ReturnType<typeof setTimeout> | null = null;
+        let disposed = false;
+
+        const trackSnapshot = () => {
+            presenceTimer = null;
+            if (disposed || !isSubscribed.current || lastTrackedValue === metadataValue) return;
+            lastTrackedAt = Date.now();
+            lastTrackedValue = metadataValue;
+            void signaling.track(snapshot).then(result => {
+                if (result !== 'ok') addLog(`Presence update: ${result}`);
+            }).catch(error => addLog(`Presence update failed: ${error}`));
+        };
+        const publish = () => {
+            if (disposed || !isSubscribed.current) return;
+            const value = {
+                username: usernameRef.current, team: teamRef.current,
+                rotation: rotationRef.current, playMode: playModeRef.current,
+            };
+            const serialized = JSON.stringify(value);
+            if (serialized !== metadataValue) {
+                metadataValue = serialized;
+                snapshot = { ...value, revision: ++metadataRevision };
+                signal('mesh-metadata', snapshot as unknown as Record<string, unknown>);
+            }
+            // Presence permits five updates per thirty seconds. Broadcast gives
+            // existing players immediate framing/team updates; the coalesced
+            // snapshot keeps late joiners current without closing the channel.
+            if (lastTrackedValue !== metadataValue && presenceTimer === null) {
+                const delay = Math.max(0, 6500 - (Date.now() - lastTrackedAt));
+                if (delay === 0) trackSnapshot();
+                else presenceTimer = setTimeout(trackSnapshot, delay);
+            }
+        };
+        publishMetadata.current = publish;
 
         const flushIce = async (peerId: string, pc: RTCPeerConnection) => {
             const queue = iceQueues.current.get(peerId) ?? [];
@@ -364,7 +407,13 @@ export const useWebRTC = (
 
                 // New peers: the lower id initiates the offer
                 presentIds.forEach(peerId => {
-                    const entry = state[peerId]?.[0];
+                    clearTimeout(departureTimers.get(peerId));
+                    departureTimers.delete(peerId);
+                    const presenceEntry = state[peerId]?.[0];
+                    const cached = metadataByPeer.get(peerId);
+                    const entry = cached && (cached.revision ?? 0) > (presenceEntry?.revision ?? 0)
+                        ? cached : presenceEntry;
+                    if (entry) metadataByPeer.set(peerId, entry);
                     const peerUsername = entry?.username ?? 'Duelist';
                     const peerTeam = entry?.team ?? null;
                     const peerRotation = entry?.rotation ?? 0;
@@ -393,9 +442,30 @@ export const useWebRTC = (
                 Array.from(peerConnections.current.keys())
                     .filter(id => !presentIds.includes(id))
                     .forEach(id => {
-                        addLog(`Peer left: ${id}`);
-                        removePeer(id);
+                        if (departureTimers.has(id)) return;
+                        // Presence can briefly omit a member while its metadata
+                        // changes. Keep the existing call through that sync burst.
+                        departureTimers.set(id, setTimeout(() => {
+                            departureTimers.delete(id);
+                            if (signaling.presenceState()[id]) return;
+                            addLog(`Peer left: ${id}`);
+                            metadataByPeer.delete(id);
+                            removePeer(id);
+                        }, 5000));
                     });
+            })
+            .on('broadcast', { event: 'mesh-metadata' }, ({ payload }) => {
+                const peerId = payload.from as string;
+                if (peerId === myId) return;
+                const incoming = payload as PresencePayload;
+                if ((incoming.revision ?? 0) < (metadataByPeer.get(peerId)?.revision ?? 0)) return;
+                metadataByPeer.set(peerId, incoming);
+                if (peerConnections.current.has(peerId)) {
+                    upsertPeer(peerId, {
+                        username: incoming.username, team: incoming.team,
+                        rotation: incoming.rotation, playMode: incoming.playMode,
+                    });
+                }
             })
             .on('broadcast', { event: 'mesh-offer' }, async ({ payload }) => {
                 if (payload.to !== myId) return;
@@ -493,20 +563,23 @@ export const useWebRTC = (
                 setLatestReceivedRoll(payload.data as DiceRoll);
             })
             .subscribe(async (status) => {
+                if (disposed) return;
                 addLog(`Supabase: ${status}`);
                 if (status === 'SUBSCRIBED') {
                     isSubscribed.current = true;
-                    await signaling.track({
-                        username: usernameRef.current,
-                        team: teamRef.current,
-                        rotation: rotationRef.current,
-                        playMode: playModeRef.current,
-                    });
+                    lastTrackedValue = '';
+                    publish();
+                } else {
+                    isSubscribed.current = false;
                 }
             });
 
         return () => {
             addLog('Cleaning up mesh...');
+            disposed = true;
+            publishMetadata.current = null;
+            if (presenceTimer !== null) clearTimeout(presenceTimer);
+            departureTimers.forEach(timer => clearTimeout(timer));
             isSubscribed.current = false;
             peerConnections.current.forEach(pc => pc.close());
             peerConnections.current.clear();
@@ -519,7 +592,7 @@ export const useWebRTC = (
             channel.current = null;
         };
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [roomId]);
+    }, [roomId, rtcConfiguration]);
 
     // ─────────────────────────────────────────────────────────────────
     // Attach local tracks to every peer when the stream becomes available
@@ -611,8 +684,7 @@ export const useWebRTC = (
     // Publish seat and framing metadata. Presence rather than a data channel
     // message, so a player joining later still sees the current values.
     useEffect(() => {
-        if (!isSubscribed.current || !channel.current) return;
-        channel.current.track({ username: usernameRef.current, team: myTeam, rotation: videoRotation, playMode });
+        publishMetadata.current?.();
     }, [myTeam, username, videoRotation, playMode]);
 
     const resolvedPeers = useMemo<RemotePeer[]>(
