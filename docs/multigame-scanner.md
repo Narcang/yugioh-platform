@@ -1,6 +1,6 @@
 # Multi-game scanner preview
 
-The `/scanner` lab selects Yu-Gi-Oh!, Pokémon, Magic: The Gathering, One Piece, Dragon Ball Fusion World or Riftbound. Switching games stops the old stream, terminates its worker, clears results and loads only the selected index. In-flight work from the old game cannot identify cards in the new game. This remains an isolated preview, separate from production table play.
+The `/scanner` lab selects Yu-Gi-Oh!, Pokémon, Magic: The Gathering, One Piece, Dragon Ball Fusion World or Riftbound. Switching games stops the old stream, terminates its worker, clears results and loads only the selected index. In-flight work from the old game cannot identify cards in the new game. The table integration shares this worker and selects the game from the room; see `table-scanner.md`.
 
 Pokémon references are read from the existing public `pokemon_cards` table through the anonymous Data API. No schema, accounts, decks or room state are changed. The catalogue builder requires the project's existing `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY`; no service-role key is used.
 
@@ -30,4 +30,4 @@ Run `node scripts/test-multigame-scanner.cjs` with a local scanner at port 3101 
 
 Current reference coverage: Magic 35,092 available / 214 unavailable; One Piece 3,018 / 0; Dragon Ball Fusion World 1,998 / 7; Riftbound 1,020 / 0. Source images missing with HTTP 404 are excluded, not replaced by guessed card images.
 
-The initial all-source Vercel build reached the 45-minute build limit while processing Riftbound. Preview builds now first restore the unchanged Yu-Gi-Oh! and Pokémon packs from our immutable, already-tested Pokémon preview. `restore-scanner-baseline.mjs` pins both index SHA-256 checksums, validates referenced shard IDs and pack membership, and writes the index only after all packs succeed. A missing/deleted/incompatible baseline falls back to the existing source builders. Only public reference assets are fetched; camera photos, credentials and application source are never copied. This avoids re-encoding the two existing catalogues for the four-game extension.
+Builds restore all six verified release corpora from the official site or the immutable tested preview. `restore-scanner-baseline.mjs` pins index SHA-256 checksums, validates versions, referenced shard IDs and pack membership, and writes each index only after its packs succeed. A missing or incompatible snapshot falls back to the source builders. Only public reference assets are copied; camera photos, credentials and application source are never copied. The release snapshot has 35,090 Magic references available (216 source images unavailable), rather than the earlier local validation snapshot above.

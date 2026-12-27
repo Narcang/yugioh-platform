@@ -116,7 +116,7 @@ function extract(frame) {
 function referencePack(entry) {
  let promise=shards.get(entry.shard);
  if(!promise){
-  promise=fetch(`/scanner/${game}/refs-${entry.shard}.json`).then(r=>{if(!r.ok)throw Error('Riferimenti non disponibili');return r.json();});
+  promise=fetch(`/scanner/${game}/refs-${entry.shard}.json`).then(r=>{if(!r.ok)throw Error('Riferimenti non disponibili');return r.json();}).catch(error=>{shards.delete(entry.shard);throw error;});
   shards.set(entry.shard,promise);
   if(shards.size>128)shards.delete(shards.keys().next().value);
  }

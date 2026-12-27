@@ -2,6 +2,7 @@
 import React, { createContext, useContext, useState, useEffect, useRef, ReactNode } from 'react';
 import { usePathname } from 'next/navigation';
 import { findUltraWideRearCamera, isHandheldDevice } from '@/lib/device';
+import { stripLocalePrefix } from '@/lib/localePath';
 
 export type FacingMode = 'user' | 'environment';
 
@@ -58,7 +59,7 @@ export const MediaProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     // The deck pages have no video at all, and this provider lives in the root
     // layout: without this, opening a deck would pop a camera permission prompt
     // for nothing.
-    const isMediaRoute = usePathname() === '/';
+    const isMediaRoute = stripLocalePrefix(usePathname()) === '/';
     const hasRequestedMedia = useRef(false);
     const streamRef = useRef<MediaStream | null>(null);
 
